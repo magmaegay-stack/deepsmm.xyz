@@ -12,10 +12,11 @@ error_reporting(E_ALL & ~E_NOTICE & ~E_WARNING & ~E_DEPRECATED);
 
 return [
   'db' => [
-    'name'    =>  getenv('DB_NAME') ? getenv('DB_NAME') : 'smmpanel',
-    'host'    =>  getenv('DB_HOST') ? getenv('DB_HOST') : '127.0.0.1',
-    'user'    =>  getenv('DB_USER') ? getenv('DB_USER') : 'root',
-    'pass'    =>  getenv('DB_PASS') !== false ? getenv('DB_PASS') : 'root',
+    'name'    =>  getenv('DB_NAME') ? getenv('DB_NAME') : 'deepsmm',
+    'host'    =>  getenv('DB_HOST') ? getenv('DB_HOST') : 'gateway01.us-west-2.prod.aws.tidbcloud.com',
+    'user'    =>  getenv('DB_USER') ? getenv('DB_USER') : '2ez5163rGDgMtSz.root',
+    'pass'    =>  getenv('DB_PASS') !== false ? getenv('DB_PASS') : 'WVgxbbyE5N4TUXPN',
+    'port'    =>  '4000',
     'charset' =>  'utf8mb4' 
   ]
 ];
