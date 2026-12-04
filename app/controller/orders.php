@@ -374,27 +374,23 @@ endif;
 
 $c_id = $user['client_id'];
 $to = 25;
-$count = $conn->query(
-  "SELECT * FROM orders WHERE client_id='$c_id' && dripfeed='1' && subscriptions_type='1' $search "
+$countStmt = $conn->query(
+  "SELECT COUNT(*) FROM orders WHERE client_id='$c_id' && dripfeed='1' && subscriptions_type='1' $search "
 );
-if (empty($count)) {
-  $count = 0;
-} else {
-  $count = $count->rowCount();
-}
+$count = $countStmt ? (int)$countStmt->fetchColumn() : 0;
 
 $pageCount = ceil($count / $to);
 if ($page > $pageCount) :
 $page = 1;
 endif;
 $where = $page * $to - $to;
+if ($where < 0) { $where = 0; }
 $paginationArr = [
   'count' => $pageCount,
   'current' => $page,
   'next' => $page + 1,
   'previous' => $page - 1,
 ];
-$orders = $conn->prepare("SELECT * FROM services RIGHT JOIN categories ON categories.category_id = services.category_id LEFT JOIN service_api ON service_api.id = services.service_api WHERE categories.category_deleted=:cat_del AND services.service_type = :type ORDER BY categories.category_line,services.service_line ".$siraal);
 $orders = $conn->prepare(
   "SELECT * FROM orders INNER JOIN services ON services.service_id = orders.service_id && orders.dripfeed=:dripfeed && orders.subscriptions_type=:subs && orders.client_id=:c_id $search ORDER BY orders.order_id DESC LIMIT $where,$to "
 );
@@ -402,11 +398,24 @@ $orders->execute(['c_id' => $user['client_id'], 'dripfeed' => 1, 'subs' => 1]);
 $orders = $orders->fetchAll(PDO::FETCH_ASSOC);
 $ordersList = [];
 
+// Batch-load tasks for all displayed orders in 1 query
+$tasksByOrder = [];
+if (!empty($orders)) {
+  $orderIds = array_map(function($o) { return (int)$o['order_id']; }, $orders);
+  $placeholders = implode(',', array_fill(0, count($orderIds), '?'));
+  $tStmt = $conn->prepare("SELECT * FROM tasks WHERE client_id = ? AND order_id IN ($placeholders) ORDER BY task_id DESC");
+  $tStmt->execute(array_merge([$user['client_id']], $orderIds));
+  foreach ($tStmt->fetchAll(PDO::FETCH_ASSOC) as $tRow) {
+    $tasksByOrder[$tRow['order_id']][] = $tRow;
+  }
+}
+$enabledCurrencies = get_currencies_array("enabled");
+
 foreach ($orders as $order) {
     // Check if the order is pending
     
-  // Calculate the order completion time
-  if ($order['order_status'] == 'completed') {
+  // Calculate the order completion time only if not already stored
+  if ($order['order_status'] == 'completed' && empty($order['completion_time'])) {
     $order_updated = strtotime($order['last_check']); // Convert to timestamp
     $order_created = strtotime($order['order_create']); // Convert to timestamp
 
@@ -428,7 +437,7 @@ foreach ($orders as $order) {
         $order['completion_time'] = "$seconds seconds"; // Display minutes and seconds only
     }
 
-    // Optionally, store the completion time in the database or use it for other logic
+    // Store the completion time in the database once
     $update_order = $conn->prepare(
         "UPDATE orders SET completion_time = :completion_time WHERE order_id = :order_id"
     );
@@ -441,6 +450,10 @@ foreach ($orders as $order) {
 // Include the calculated completion time in the order details
 $o['completion_time'] = $order['completion_time'] ?: NULL;
 
+  $orderTasks = $tasksByOrder[$order['order_id']] ?? [];
+  $refillTasks = array_values(array_filter($orderTasks, function($t) use ($order) {
+    return (int)$t['task_type'] === 1 && (int)$t['service_id'] === (int)$order['service_id'];
+  }));
 
   $service_refill = $order['is_refill'];
   $show_refill = $order['show_refill'];
@@ -463,15 +476,7 @@ $o['completion_time'] = $order['completion_time'] ?: NULL;
     $service_refill == 1 &&
     $order_status == 'completed'
   ) {
-    $refillLog = countRow([
-      'table' => 'tasks',
-      'where' => [
-        'task_type' => 1,
-        'client_id' => $user['client_id'],
-        'order_id' => $order['order_id'],
-        'service_id' => $order['service_id'],
-      ],
-    ]);
+    $refillLog = count($refillTasks);
 
     //check whether a refill exists or its an fresh order with no refills previously
 
@@ -501,11 +506,7 @@ $o['completion_time'] = $order['completion_time'] ?: NULL;
     } else {
       // already few or more refill has been taken place for it...next ;;
 
-      $refill_tasks = $conn->prepare(
-        'SELECT * FROM tasks WHERE task_type=:type && order_id=:id ORDER BY task_id DESC LIMIT 1'
-      );
-      $refill_tasks->execute(['id' => $order['order_id'], 'type' => 1]);
-      $refill_tasks = $refill_tasks->fetch(PDO::FETCH_ASSOC);
+      $refill_tasks = $refillTasks[0];
 
       $last_refill_time = $refill_tasks['task_updated_at'];
       $last_refill_time_1Day = date(
@@ -545,37 +546,20 @@ $o['completion_time'] = $order['completion_time'] ?: NULL;
     $o['refillButton'] = 1;
   }
 
+  $hasBlockingCancelTask = false;
+  foreach ($orderTasks as $tRow) {
+    if ((int)$tRow['task_type'] === 2 && in_array($tRow['task_status'], ['pending', 'inprogress', 'rejected'], true)) {
+      $hasBlockingCancelTask = true;
+      break;
+    }
+  }
+
   if (
     $order['cancelbutton'] == 1 &&
     ($order['order_status'] == 'pending' ||
       $order['order_status'] == 'processing' ||
       $order['order_status'] == 'inprogress') &&
-    !countRow([
-      'table' => 'tasks',
-      'where' => [
-        'task_type' => 2,
-        'task_status' => 'pending',
-        'client_id' => $user['client_id'],
-        'order_id' => $order['order_id'],
-      ],
-    ]) && !countRow([
-      'table' => 'tasks',
-      'where' => [
-        'task_type' => 2,
-        'task_status' => 'inprogress',
-        'client_id' => $user['client_id'],
-        'order_id' => $order['order_id'],
-      ],
-    ]) &&
-    !countRow([
-      'table' => 'tasks',
-      'where' => [
-        'task_type' => 2,
-        'task_status' => 'rejected',
-        'client_id' => $user['client_id'],
-        'order_id' => $order['order_id'],
-      ],
-    ])
+    !$hasBlockingCancelTask
   ) {
     $o['cancelButton'] = true;
   } else {
@@ -585,7 +569,7 @@ $o['completion_time'] = $order['completion_time'] ?: NULL;
   $o['id'] = $order['order_id'];
   $o['date'] = date('Y-m-d H:i:s', strtotime($order['order_create']));
   $o['link'] = $order['order_url'];
-  $o['charge'] = format_amount_string($user["currency_type"], from_to(get_currencies_array("enabled"), $settings["site_base_currency"], $user["currency_type"], $order['order_charge']));
+  $o['charge'] = format_amount_string($user["currency_type"], from_to($enabledCurrencies, $settings["site_base_currency"], $user["currency_type"], $order['order_charge']));
   $o['start_count'] = $order['order_start'];
   $o['quantity'] = $order['order_quantity'];
   $o['category_id'] = $order['category_id'];

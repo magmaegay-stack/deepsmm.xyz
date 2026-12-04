@@ -86,6 +86,17 @@ endif;
 
 
 
+$clientId = (int)($user["client_id"] ?? 0);
+$allowedServices = [];
+if ($clientId > 0 && $services) {
+    $csStmt = $conn->prepare("SELECT service_id FROM clients_service WHERE client_id=:c_id");
+    $csStmt->execute(["c_id" => $clientId]);
+    foreach ($csStmt->fetchAll(PDO::FETCH_COLUMN) as $sid) {
+        $allowedServices[$sid] = true;
+    }
+}
+$enabledCurrencies = get_currencies_array("enabled");
+
 $i = 0;
 foreach ($services as $service) {
     
@@ -98,18 +109,14 @@ if(!$serviceNameLang[$user["lang"]]){
 } else {
    $service_name = $serviceNameLang[$user["lang"]];
 }
-    $price = service_price($service) / 1000 ;
-
 
 $price = service_price($service["service_id"]);
  $percent = $user["discount_percentage"]/100;
 $price81 = $price*$percent;
 $price666 = $price-$price81;
-$final_service_price = format_amount_string($user["currency_type"],from_to(get_currencies_array("enabled"),$settings["site_base_currency"],$user["currency_type"],$price666));
+$final_service_price = format_amount_string($user["currency_type"],from_to($enabledCurrencies,$settings["site_base_currency"],$user["currency_type"],$price666));
 
-$search = $conn->prepare("SELECT * FROM clients_service WHERE service_id=:service && client_id=:c_id ");
-$search->execute(array("service" => $service["service_id"], "c_id" => $user["client_id"]));
-if ($service["service_secret"] == 2 || $search->rowCount()):
+if ($service["service_secret"] == 2 || isset($allowedServices[$service["service_id"]])):
 $serviceList.= "<option data-content=\"".htmlentities("<span class=\"badge badge-secondary style-text-primary badge-rounded\">".$service["service_id"]."</span>")." ".$service_name . " - " .$final_service_price." per 1000\" value='" . $service['service_id'] . "' ";
 if (isset($_SESSION["data"]["services"])) {$_SESSION["selected_service_id"] = $_SESSION["data"]["services"];}
 if (isset($_SESSION["selected_service_id"]) && $_SESSION["selected_service_id"] == $service["service_id"] && $i != 0) :
@@ -173,6 +180,14 @@ endif;
     if (empty($services)) {
         $serviceList = "<option value='0'>No favorite services found</option>";
     } else {
+        $allowedFavServices = [];
+        $csStmt = $conn->prepare("SELECT service_id FROM clients_service WHERE client_id = :cid");
+        $csStmt->execute(["cid" => $clientId]);
+        foreach ($csStmt->fetchAll(PDO::FETCH_COLUMN) as $sid) {
+            $allowedFavServices[$sid] = true;
+        }
+        $enabledCurrencies = get_currencies_array("enabled");
+
         foreach ($services as $service) {
             $serviceNameLang = json_decode($service["name_lang"], true);
             $service_name = $serviceNameLang[$user["lang"]] ?? $service["service_name"];
@@ -181,13 +196,10 @@ endif;
             $discount = $price * ($user["discount_percentage"] / 100);
             $final_price = format_amount_string(
                 $user["currency_type"],
-                from_to(get_currencies_array("enabled"), $settings["site_base_currency"], $user["currency_type"], $price - $discount)
+                from_to($enabledCurrencies, $settings["site_base_currency"], $user["currency_type"], $price - $discount)
             );
 
-            $check = $conn->prepare("SELECT * FROM clients_service WHERE service_id = :sid AND client_id = :cid");
-            $check->execute(["sid" => $service["service_id"], "cid" => $clientId]);
-
-            if ($service["service_secret"] == 2 || $check->rowCount()) {
+            if ($service["service_secret"] == 2 || isset($allowedFavServices[$service["service_id"]])) {
                 $serviceList .= "<option data-content=\"" . htmlentities("<span class='badge badge-secondary style-text-primary badge-rounded'>" . $service["service_id"] . "</span> " . $service_name . " - " . $final_price . " per 1000") . "\" value='" . $service["service_id"] . "'";
 
                 if ($i == 0) $serviceList .= " selected";
@@ -219,12 +231,6 @@ elseif ($action == "service_detail"):
             </div>';
     endif;
 
-$s_id = $_POST["service"];
-    $service = $conn->prepare("SELECT * FROM services WHERE service_id=:s_id");
-    $service->execute(array('s_id' => $s_id));
-    $service = $service->fetch(PDO::FETCH_ASSOC);
-    $service["service_price"] = service_price($service["service_id"]);
-        
       $multiDesc  =  json_decode($service["description_lang"],true);
         if( $multiDesc[$user["lang"]] ):
           $desc = $multiDesc[$user["lang"]];

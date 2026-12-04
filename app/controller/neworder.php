@@ -60,23 +60,25 @@ $s["service_min"]   = $row["service_min"];
     endif;
 
   }*/
-  $insert = $conn->prepare("INSERT INTO client_report SET client_id=:c_id, action=:action, report_ip=:ip, report_date=:date ");
-        $insert->execute(array("c_id"=>$row["client_id"],"action"=>"User successfully authenticated.","ip"=>GetIP(),"date"=>date("Y-m-d H:i:s") ));
-        $update = $conn->prepare("UPDATE clients SET login_date=:date, login_ip=:ip WHERE client_id=:c_id ");
-        $update->execute(array("c_id"=>$row["client_id"],"date"=>date("Y.m.d H:i:s"),"ip"=>GetIP() ));
+$neworderBoot = deepsmm_cache_remember('neworder_boot', 120, function () use ($conn) {
+  $imgStmt = $conn->prepare("SELECT * FROM files");
+  $imgStmt->execute();
+  $imgs = array_group_by($imgStmt->fetchAll(PDO::FETCH_ASSOC) ?: [], "id");
 
+  $catStmt = $conn->prepare("SELECT * FROM categories WHERE category_type=:type AND category_deleted=:deleted ORDER BY categories.category_line ASC ");
+  $catStmt->execute(array("type"=>2,"deleted" => 0));
+  $cats = $catStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-$images = $conn->prepare("SELECT * FROM files");
+  return [
+    'images' => $imgs,
+    'categories' => $cats,
+  ];
+});
 
-$images->execute();
-
-$images = $images->fetchAll(PDO::FETCH_ASSOC);
-$images = array_group_by($images,"id");
+$images = $neworderBoot['images'];
 $category_html = "";
 $category_html_simplify = "";
-$categories1 = $conn->prepare("SELECT * FROM categories WHERE category_type=:type AND category_deleted=:deleted  ORDER BY categories.category_line ASC ");
-$categories1->execute(array("type"=>2,"deleted" => 0));
-$categories1 = $categories1->fetchAll(PDO::FETCH_ASSOC);
+$categories1 = $neworderBoot['categories'];
 for($i = 0;$i < count($categories1);$i++){
 $id = $categories1[$i]["category_id"];
 $name = $categories1[$i]["category_name"];

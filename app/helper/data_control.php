@@ -2,11 +2,18 @@
 
 function getCurrencyUnit()
 {
-    global $conn;
-    $lang = $conn->prepare("SELECT site_base_currency FROM settings WHERE id=:id");
-    $lang->execute(array("id" => 1));
-    $langRow = $lang->fetch(PDO::FETCH_ASSOC);
-    return $langRow["site_base_currency"];
+    global $conn, $settings;
+    if (!empty($settings["site_base_currency"])) {
+        return $settings["site_base_currency"];
+    }
+    static $unit = null;
+    if ($unit === null) {
+        $lang = $conn->prepare("SELECT site_base_currency FROM settings WHERE id=:id");
+        $lang->execute(array("id" => 1));
+        $langRow = $lang->fetch(PDO::FETCH_ASSOC);
+        $unit = $langRow["site_base_currency"] ?? 'USD';
+    }
+    return $unit;
 }
 
 function CreateApiKey($data)
@@ -168,38 +175,63 @@ function serviceSpeed($speed, $price)
     }
 }
 
+function _deepsmm_client_prices_map($userid)
+{
+    global $conn;
+    static $cache = [];
+    $uid = (int)$userid;
+    if ($uid <= 0) {
+        return [];
+    }
+    if (!isset($cache[$uid])) {
+        $stmt = $conn->prepare("SELECT service_id, service_price FROM clients_price WHERE client_id=:c_id");
+        $stmt->execute(array("c_id" => $uid));
+        $map = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $map[$r["service_id"]] = $r["service_price"];
+        }
+        $cache[$uid] = $map;
+    }
+    return $cache[$uid];
+}
+
+function _deepsmm_service_base_prices_map()
+{
+    global $conn;
+    static $map = null;
+    if ($map === null) {
+        $map = deepsmm_cache_remember('services_base_prices', 120, function () use ($conn) {
+            $stmt = $conn->query("SELECT service_id, service_price FROM services");
+            $res = [];
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $res[$r["service_id"]] = $r["service_price"];
+            }
+            return $res;
+        });
+    }
+    return $map;
+}
+
 function service_price($service)
 {
-    global $conn, $user;
-    $row = $conn->prepare("SELECT * FROM clients_price WHERE service_id=:s_id && client_id=:c_id ");
-    $row->execute(array("s_id" => $service, "c_id" => $user["client_id"]));
-    if ($row->rowCount()) {
-        $row = $row->fetch(PDO::FETCH_ASSOC);
-        $price = $row["service_price"];
-    } else {
-        $row = $conn->prepare("SELECT * FROM services WHERE service_id=:id");
-        $row->execute(array("id" => $service));
-        $row = $row->fetch(PDO::FETCH_ASSOC);
-        $price = $row["service_price"];
+    global $user;
+    $uid = $user["client_id"] ?? 0;
+    $clientMap = _deepsmm_client_prices_map($uid);
+    if (array_key_exists($service, $clientMap)) {
+        return $clientMap[$service];
     }
-    return $price;
+    $baseMap = _deepsmm_service_base_prices_map();
+    return $baseMap[$service] ?? null;
 }
 
 function client_price($service, $userid)
 {
-    global $conn, $user;
-    $row = $conn->prepare("SELECT * FROM clients_price WHERE service_id=:s_id && client_id=:c_id ");
-    $row->execute(array("s_id" => $service, "c_id" => $userid));
-    if ($row->rowCount()) {
-        $row = $row->fetch(PDO::FETCH_ASSOC);
-        $price = $row["service_price"];
-    } else {
-        $row = $conn->prepare("SELECT * FROM services WHERE service_id=:id");
-        $row->execute(array("id" => $service));
-        $row = $row->fetch(PDO::FETCH_ASSOC);
-        $price = $row["service_price"];
+    $clientMap = _deepsmm_client_prices_map($userid);
+    if (array_key_exists($service, $clientMap)) {
+        return $clientMap[$service];
     }
-    return $price;
+    $baseMap = _deepsmm_service_base_prices_map();
+    return $baseMap[$service] ?? null;
 }
 
 function open_bankpayment($user)
@@ -233,22 +265,22 @@ function countRow($data)
 {
     global $conn;
     $where = "";
-    if ($data["where"]):
+    if (!empty($data["where"])) {
         $where = "WHERE ";
+        $execute = [];
         foreach ($data["where"] as $key => $value) {
             $where .= " $key=:$key && ";
             $execute[$key] = $value;
         }
         $where = substr($where, 0, -3);
-        $row = $conn->prepare("SELECT * FROM " . $data['table'] . " $where ");
-    else:
+        $row = $conn->prepare("SELECT COUNT(*) FROM " . $data['table'] . " $where ");
+    } else {
         $execute = array();
-        $row = $conn->prepare("SELECT * FROM " . $data['table']);
-    endif;
+        $row = $conn->prepare("SELECT COUNT(*) FROM " . $data['table']);
+    }
 
     $row->execute($execute);
-    $validate = $row->rowCount();
-    return $validate;
+    return (int)$row->fetchColumn();
 }
 
 function getRows($data)
@@ -800,32 +832,27 @@ function priceFormat($price)
 function icon($images, $category_id, $category_name)
 {
     global $conn;
-    // $category_name = Normalizer::normalize($category_name, Normalizer::FORM_KC);
+    static $iconsMap = null;
+    if ($iconsMap === null) {
+        $iconsMap = deepsmm_cache_remember('categories_icons_map', 120, function () use ($conn) {
+            $stmt = $conn->query("SELECT category_id, category_icon FROM categories");
+            $map = [];
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $map[$r['category_id']] = json_decode($r['category_icon'] ?? '', true) ?: [];
+            }
+            return $map;
+        });
+    }
 
-    //$category_name = strtolower($category_name);
-    $icon = "";
-
-
-    $category_icon = $conn->prepare("SELECT category_icon FROM categories WHERE category_id=:cid");
-    $category_icon->execute(
-        array(
-            "cid" => $category_id
-        )
-    );
-    $category_icon = json_decode($category_icon->fetch(PDO::FETCH_ASSOC)["category_icon"], true);
-
-
-    $category_icon_type = $category_icon["icon_type"];
+    $category_icon = $iconsMap[$category_id] ?? [];
+    $category_icon_type = $category_icon["icon_type"] ?? '';
 
     if ($category_icon_type == "image") {
-
-        $icon = "<img src=\"" . $images[$category_icon["image_id"]][0]["link"] . "\" class=\"img-responsive btn-group-vertical\">";
+        $icon = "<img src=\"" . ($images[$category_icon["image_id"]][0]["link"] ?? '') . "\" class=\"img-responsive btn-group-vertical\">";
     } elseif ($category_icon_type == "icon") {
-
-        $icon = "<i style=\"font-size:20px;\" class=\"" . $category_icon["icon_class"] . "\" aria-hidden=\"true\"></i>";
+        $icon = "<i style=\"font-size:20px;\" class=\"" . ($category_icon["icon_class"] ?? '') . "\" aria-hidden=\"true\"></i>";
     } else {
         $icon = "";
-
     }
 
     return htmlentities($icon);
@@ -876,19 +903,36 @@ function RAND_STRING($length)
 }
 
 
-function get_currencies_array($all = "enabled", $grouped_by = "currency_code")
+function _deepsmm_all_currencies()
 {
     global $conn;
-    if ($all == "enabled") {
-        $sql = " WHERE is_enable=1";
-    } elseif ($all == "all") {
-        $sql = "";
+    if (!empty($GLOBALS['__deepsmm_currencies_all']) && is_array($GLOBALS['__deepsmm_currencies_all'])) {
+        return $GLOBALS['__deepsmm_currencies_all'];
     }
-    $currencies = $conn->prepare("SELECT * FROM currencies$sql");
-    $currencies->execute();
-    $currencies = $currencies->fetchAll(PDO::FETCH_ASSOC);
-    $currency_grouped = array_group_by($currencies, $grouped_by);
-    return $currency_grouped;
+    $rows = deepsmm_cache_remember('currencies_all_rows', 120, function () use ($conn) {
+        $stmt = $conn->prepare("SELECT * FROM currencies");
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    });
+    $GLOBALS['__deepsmm_currencies_all'] = $rows;
+    return $rows;
+}
+
+function get_currencies_array($all = "enabled", $grouped_by = "currency_code")
+{
+    static $groupedCache = [];
+    $cacheKey = $all . '|' . $grouped_by;
+    if (isset($groupedCache[$cacheKey])) {
+        return $groupedCache[$cacheKey];
+    }
+    $rows = _deepsmm_all_currencies();
+    if ($all === "enabled") {
+        $rows = array_values(array_filter($rows, function ($r) {
+            return (int)$r['is_enable'] === 1;
+        }));
+    }
+    $groupedCache[$cacheKey] = array_group_by($rows, $grouped_by);
+    return $groupedCache[$cacheKey];
 }
 
 
@@ -896,6 +940,7 @@ function get_currencies_array($all = "enabled", $grouped_by = "currency_code")
 
 function from_to($currencies_array, $from, $to, $amount)
 {
+    global $settings;
     if (empty($from)) {
         $from = getCurrencyUnit();
     }
@@ -904,7 +949,7 @@ function from_to($currencies_array, $from, $to, $amount)
     }
     $amount = floatval($amount);
 
-    $base_currency = strtolower($settings["site_base_currency"]);
+    $base_currency = strtolower(!empty($settings["site_base_currency"]) ? $settings["site_base_currency"] : getCurrencyUnit());
     if (count($currencies_array) && strtolower($from) != strtolower($to) && strtolower($from) != $base_currency && strtolower($to) != $base_currency) {
         $inverse = $currencies_array[$from][0]["currency_inverse_rate"];
         // amount to usd
@@ -928,60 +973,36 @@ function from_to($currencies_array, $from, $to, $amount)
 
 function currency_array_group_by_code()
 {
-    global $conn;
-    $currencies = $conn->prepare("SELECT * FROM currencies");
-    $currencies->execute();
-    $currencies = $currencies->fetchAll(PDO::FETCH_ASSOC);
-
-    $currencies = array_group_by($currencies, "currency_code");
-    return $currencies;
+    return get_currencies_array("all", "currency_code");
 }
 
 function get_default_currency()
 {
-    global $conn;
-    $site_curr = $conn->prepare("SELECT site_base_currency FROM settings WHERE id=:id");
-    $site_curr->execute(array("id" => 1));
-    $site_curr = $site_curr->fetch(PDO::FETCH_ASSOC)["site_base_currency"];
-    return $site_curr;
+    return getCurrencyUnit();
 }
 
 function get_currency_hash_by_code($code)
 {
-    global $conn;
-    $site_curr = $conn->prepare("SELECT currency_hash FROM currencies WHERE currency_code=:code");
-
-    $site_curr->execute(array("code" => $code));
-
-    $site_curr = $site_curr->fetch(PDO::FETCH_ASSOC)["currency_hash"];
-    return $site_curr;
+    $byCode = get_currencies_array("all", "currency_code");
+    return $byCode[$code][0]["currency_hash"] ?? null;
 }
 
 function get_currency_code_by_id($id)
 {
-    global $conn;
-    $curr_code = $conn->prepare("SELECT currency_code FROM currencies WHERE id=:id");
-    $curr_code->execute(array("id" => $id));
-    $curr_code = $curr_code->fetch(PDO::FETCH_ASSOC)["currency_code"];
-    return $curr_code;
+    $byId = get_currencies_array("all", "id");
+    return $byId[$id][0]["currency_code"] ?? null;
 }
 
 
 function get_currency_symbol_by_code($code)
 {
-    global $conn;
-    $curr_sym = $conn->prepare("SELECT currency_symbol FROM currencies WHERE currency_code=:currency_code");
-    $curr_sym->execute(array("currency_code" => $code));
-    $curr_sym = $curr_sym->fetch(PDO::FETCH_ASSOC)["currency_symbol"];
-    return $curr_sym;
+    $byCode = get_currencies_array("all", "currency_code");
+    return $byCode[$code][0]["currency_symbol"] ?? null;
 }
 function get_symbol_position_by_code($code)
 {
-    global $conn;
-    $sym_pos = $conn->prepare("SELECT symbol_position FROM currencies WHERE currency_code=:currency_code");
-    $sym_pos->execute(array("currency_code" => $code));
-    $sym_pos = $sym_pos->fetch(PDO::FETCH_ASSOC)["symbol_position"];
-    return $sym_pos;
+    $byCode = get_currencies_array("all", "currency_code");
+    return $byCode[$code][0]["symbol_position"] ?? null;
 }
 
 function ROUND_AMOUNT($amount, $precision = 2)
@@ -1053,14 +1074,18 @@ function replaceKeys($oldKey, $newKey, array $input)
 function GET_API_NAME_BY_ID($API_ID)
 {
     global $conn;
-    $API_NAME = $conn->prepare("SELECT api_name FROM service_api WHERE id=:id");
-    $API_NAME->execute(
-        array(
-            "id" => $API_ID
-        )
-    );
-    $API_NAME = $API_NAME->fetch(PDO::FETCH_ASSOC)["api_name"];
-    return $API_NAME;
+    static $cache = null;
+    if ($cache === null) {
+        $cache = deepsmm_cache_remember('service_api_names', 120, function () use ($conn) {
+            $stmt = $conn->query("SELECT id, api_name FROM service_api");
+            $map = [];
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $map[$r['id']] = $r['api_name'];
+            }
+            return $map;
+        });
+    }
+    return $cache[$API_ID] ?? null;
 }
 
 
@@ -1068,28 +1093,30 @@ function GET_API_NAME_BY_ID($API_ID)
 function GET_SERVICE_NAME_BY_ID($service_id)
 {
     global $conn;
-    $service_name = $conn->prepare("SELECT service_name FROM services WHERE service_id=:service_id");
-    $service_name->execute(
-        array(
-            "service_id" => $service_id
-        )
-    );
-    $service_name = $service_name->fetch(PDO::FETCH_ASSOC)["service_name"];
-    return $service_name;
-
+    static $cache = [];
+    if (!array_key_exists($service_id, $cache)) {
+        $service_name = $conn->prepare("SELECT service_name FROM services WHERE service_id=:service_id");
+        $service_name->execute(array("service_id" => $service_id));
+        $cache[$service_id] = $service_name->fetch(PDO::FETCH_ASSOC)["service_name"] ?? null;
+    }
+    return $cache[$service_id];
 }
 
 function GET_IMAGE_URL_BY_ID($image_id)
 {
     global $conn;
-    $image = $conn->prepare("SELECT link FROM files WHERE id=:id");
-    $image->execute(
-        array(
-            "id" => $image_id
-        )
-    );
-    $image = $image->fetch(PDO::FETCH_ASSOC)["link"];
-    return $image;
+    static $cache = null;
+    if ($cache === null) {
+        $cache = deepsmm_cache_remember('files_links_map', 120, function () use ($conn) {
+            $stmt = $conn->query("SELECT id, link FROM files");
+            $map = [];
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $map[$r['id']] = $r['link'];
+            }
+            return $map;
+        });
+    }
+    return $cache[$image_id] ?? null;
 }
 
 
@@ -1153,33 +1180,18 @@ function obfuscate_provider_key($input)
 
 function ServicePrice($service_id = 0, $service_price = null)
 {
-    global $conn, $user;
-    $special_price = $conn->prepare("SELECT service_price FROM clients_price WHERE service_id=:service_id && client_id=:client_id ");
-    $special_price->execute(
-        array(
-            "service_id" => $service_id,
-            "client_id" => $user["client_id"]
-        )
-    );
-    if ($special_price->rowCount()) {
-        $special_price = $special_price->fetch(PDO::FETCH_ASSOC);
-        $service_price = $special_price["service_price"];
+    global $user;
+    $clientMap = _deepsmm_client_prices_map($user["client_id"] ?? 0);
+    if (array_key_exists($service_id, $clientMap)) {
+        return $clientMap[$service_id];
     }
     return $service_price;
 }
 function APIServicePrice($service_id, $service_price, $user_id)
 {
-    global $conn;
-    $special_price = $conn->prepare("SELECT service_price FROM clients_price WHERE service_id=:service_id && client_id=:client_id ");
-    $special_price->execute(
-        array(
-            "service_id" => $service_id,
-            "client_id" => $user_id
-        )
-    );
-    if ($special_price->rowCount()) {
-        $special_price = $special_price->fetch(PDO::FETCH_ASSOC);
-        $service_price = $special_price["service_price"];
+    $clientMap = _deepsmm_client_prices_map($user_id);
+    if (array_key_exists($service_id, $clientMap)) {
+        return $clientMap[$service_id];
     }
     return $service_price;
 }
@@ -1259,4 +1271,100 @@ function uuid()
     $data[6] = chr(ord($data[6]) & 0x0f | 0x40); // set version to 0010
     $data[8] = chr(ord($data[8]) & 0x3f | 0x80); // set bits 6-7 to 10
     return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
+}
+
+function build_public_services_catalog(PDO $conn, array $settings, array $user, ?string $targetCurrency = null): array
+{
+    $siraal = strtoupper(trim($settings['servis_siralama'] ?? 'ASC'));
+    if ($siraal !== 'DESC') {
+        $siraal = 'ASC';
+    }
+
+    $catalog = deepsmm_cache_remember('services_catalog_' . $siraal, 120, function () use ($conn, $siraal) {
+        $catStmt = $conn->prepare("SELECT * FROM categories WHERE category_type=:type AND category_deleted=:deleted ORDER BY categories.category_line ASC");
+        $catStmt->execute(["type" => 2, "deleted" => 0]);
+        $cats = $catStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $srvStmt = $conn->prepare("SELECT * FROM services WHERE service_type=:type AND service_deleted=:deleted ORDER BY service_line " . $siraal);
+        $srvStmt->execute(["type" => 2, "deleted" => 0]);
+        $srvs = $srvStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $byCat = [];
+        foreach ($srvs as $srv) {
+            $byCat[$srv['category_id']][] = $srv;
+        }
+
+        return [
+            'categories' => $cats,
+            'services_by_cat' => $byCat,
+        ];
+    });
+
+    $clientId = (int)($user["client_id"] ?? 0);
+    $allowedCategories = [];
+    $allowedServices = [];
+    $favoriteServices = [];
+    $clientPrices = [];
+
+    if ($clientId > 0) {
+        $ccStmt = $conn->prepare("SELECT category_id FROM clients_category WHERE client_id=:c_id");
+        $ccStmt->execute(["c_id" => $clientId]);
+        foreach ($ccStmt->fetchAll(PDO::FETCH_COLUMN) as $cid) {
+            $allowedCategories[$cid] = true;
+        }
+
+        $csStmt = $conn->prepare("SELECT service_id FROM clients_service WHERE client_id=:c_id");
+        $csStmt->execute(["c_id" => $clientId]);
+        foreach ($csStmt->fetchAll(PDO::FETCH_COLUMN) as $sid) {
+            $allowedServices[$sid] = true;
+        }
+
+        $favStmt = $conn->prepare("SELECT service_id FROM favorite_services WHERE user_id=:uid");
+        $favStmt->execute(["uid" => $clientId]);
+        foreach ($favStmt->fetchAll(PDO::FETCH_COLUMN) as $sid) {
+            $favoriteServices[$sid] = true;
+        }
+
+        $clientPrices = _deepsmm_client_prices_map($clientId);
+    }
+
+    $enabledCurrencies = get_currencies_array("enabled");
+    $baseCurrency = $settings["site_base_currency"];
+    $displayCurrency = $targetCurrency ?: (!empty($user["currency_type"]) ? $user["currency_type"] : $baseCurrency);
+
+    $categories = [];
+    foreach ($catalog['categories'] as $categoryRow) {
+        $catId = $categoryRow["category_id"];
+        if ($categoryRow["category_secret"] == 2 || isset($allowedCategories[$catId])) {
+            $rows = $catalog['services_by_cat'][$catId] ?? [];
+            $services = [];
+            foreach ($rows as $row) {
+                $sid = $row["service_id"];
+                if ($row["service_secret"] != 2 && !isset($allowedServices[$sid])) {
+                    continue;
+                }
+                $rawPrice = array_key_exists($sid, $clientPrices) ? $clientPrices[$sid] : $row["service_price"];
+                $services[] = [
+                    "service_price" => format_amount_string($displayCurrency, from_to($enabledCurrencies, $baseCurrency, $displayCurrency, $rawPrice)),
+                    "without_login_service_price" => format_amount_string($baseCurrency, from_to($enabledCurrencies, "", "", $rawPrice)),
+                    "service_id" => $sid,
+                    "service_name" => $row["service_name"],
+                    "service_description" => str_replace("\n", "<br />", $row["service_description"]),
+                    "time" => $row["time"],
+                    "service_min" => $row["service_min"],
+                    "service_max" => $row["service_max"],
+                    "is_fav" => isset($favoriteServices[$sid]),
+                ];
+            }
+
+            $categories[] = [
+                "category_name" => $categoryRow["category_name"],
+                "category_icon" => $categoryRow["category_icon"],
+                "category_id" => $catId,
+                "services" => $services,
+            ];
+        }
+    }
+
+    return $categories;
 }

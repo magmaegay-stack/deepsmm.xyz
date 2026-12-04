@@ -117,8 +117,11 @@ $username       = $_POST["username"];
     $captcha        = $_POST['g-recaptcha-response'];
     $remember       = $_POST["remember"];
     $googlesecret   = $settings["recaptcha_secret"];
- $captcha_control= file_get_contents("https://www.google.com/recaptcha/api/siteverify?secret=$googlesecret&response=" . $captcha . "&remoteip=" . $_SERVER['REMOTE_ADDR']);
- $captcha_control= json_decode($captcha_control);
+    $captcha_control = (object)['success' => true];
+    if ($settings["recaptcha"] == 2 && !empty($_SESSION["recaptcha"])) {
+      $captcha_raw = @file_get_contents("https://www.google.com/recaptcha/api/siteverify?secret=$googlesecret&response=" . $captcha . "&remoteip=" . $_SERVER['REMOTE_ADDR']);
+      $captcha_control = $captcha_raw ? json_decode($captcha_raw) : (object)['success' => false];
+    }
 
 
 if(strpos($username, $mail) == false){

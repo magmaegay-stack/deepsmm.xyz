@@ -2,8 +2,9 @@
 session_start();
 ob_start();
 $config = require __DIR__.'/app/config.php';
+require_once __DIR__.'/app/db.php';
 try {
-  $conn = new PDO("mysql:host=".$config["db"]["host"].";dbname=".$config["db"]["name"].";charset=".$config["db"]["charset"].";", $config["db"]["user"], $config["db"]["pass"], array(PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => false));
+  $conn = create_db_connection($config["db"]);
 } catch (PDOException $e) {
   die($e->getMessage());
 }

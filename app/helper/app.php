@@ -31,10 +31,12 @@ function GetIP() {
 
 function themeExtras($which) {
     global $conn;
-    $theme = $conn->prepare("SELECT * FROM themes WHERE theme_dirname=:dir ");
-    $theme->execute(array('dir' => THEME));
-    $theme = $theme->fetch(PDO::FETCH_ASSOC);
-    return json_decode($theme["theme_extras"], true);
+    return deepsmm_cache_remember('theme_extras_' . THEME, 300, function () use ($conn) {
+        $theme = $conn->prepare("SELECT * FROM themes WHERE theme_dirname=:dir ");
+        $theme->execute(array('dir' => THEME));
+        $theme = $theme->fetch(PDO::FETCH_ASSOC);
+        return json_decode($theme["theme_extras"] ?? '[]', true) ?: [];
+    });
 }
 $stylesheet = themeExtras('stylesheets');
 

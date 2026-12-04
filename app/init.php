@@ -4,43 +4,119 @@ session_start();
 ob_start();
 
 $config = require __DIR__.'/config.php';
+require_once __DIR__.'/db.php';
 
 try {
-  $conn = new PDO("mysql:host=".$config["db"]["host"].";dbname=".$config["db"]["name"].";charset=".$config["db"]["charset"].";", $config["db"]["user"], $config["db"]["pass"], array(PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => false));
+  $conn = create_db_connection($config["db"]);
 //$conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
 } catch (PDOException $e) {
   die($e->getMessage());
 }
 
-function get_currency_hash($code){
-global $conn;
-$site_curr = $conn->prepare("SELECT currency_hash FROM currencies WHERE currency_code=:code");
+// Check early if request is targeting admin panel (bypass cache on admin and clear cache on mutations)
+$reqPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+$bootStatic = deepsmm_cache_remember('boot_static', 120, function () use ($conn) {
+  $settingsStmt = $conn->prepare("SELECT * FROM settings WHERE id=:id");
+  $settingsStmt->execute(["id" => 1]);
 
-$site_curr->execute(array("code"=>$code));
+  $generalStmt = $conn->prepare("SELECT * FROM General_options WHERE id=:id");
+  $generalStmt->execute(["id" => 1]);
 
-$site_curr = $site_curr->fetch(PDO::FETCH_ASSOC)["currency_hash"];
-return $site_curr;
+  $decorationStmt = $conn->prepare("SELECT * FROM decoration WHERE id=:id");
+  $decorationStmt->execute(["id" => 1]);
+
+  $panelStmt = $conn->prepare("SELECT * FROM panel_info WHERE panel_id=:id");
+  $panelStmt->execute(["id" => 1]);
+
+  $currStmt = $conn->prepare("SELECT * FROM currencies");
+  $currStmt->execute();
+
+  return [
+    'settings' => $settingsStmt->fetch(PDO::FETCH_ASSOC) ?: [],
+    'general' => $generalStmt->fetch(PDO::FETCH_ASSOC) ?: [],
+    'decoration' => $decorationStmt->fetch(PDO::FETCH_ASSOC) ?: [],
+    'panel' => $panelStmt->fetch(PDO::FETCH_ASSOC) ?: [],
+    'currencies_all' => $currStmt->fetchAll(PDO::FETCH_ASSOC) ?: [],
+  ];
+});
+
+$settings = $bootStatic['settings'];
+$general = $bootStatic['general'];
+$decoration = $bootStatic['decoration'];
+$panel = $bootStatic['panel'];
+$currenciesAll = $bootStatic['currencies_all'];
+$GLOBALS['__deepsmm_currencies_all'] = $currenciesAll;
+
+$adminSlug = $settings['oldadminname'] ?? 'admin';
+$isAdminRequest = ($reqPath === '/' . $adminSlug || strpos($reqPath, '/' . $adminSlug . '/') === 0);
+if ($isAdminRequest) {
+  $GLOBALS['__deepsmm_bypass_cache'] = true;
+  if ($_SERVER['REQUEST_METHOD'] !== 'GET' || !empty($_GET)) {
+    deepsmm_cache_clear();
+  }
+  // Refresh settings fresh for admin view
+  $settingsStmt = $conn->prepare("SELECT * FROM settings WHERE id=:id");
+  $settingsStmt->execute(["id" => 1]);
+  $settings = $settingsStmt->fetch(PDO::FETCH_ASSOC) ?: $settings;
+  $generalStmt = $conn->prepare("SELECT * FROM General_options WHERE id=:id");
+  $generalStmt->execute(["id" => 1]);
+  $general = $generalStmt->fetch(PDO::FETCH_ASSOC) ?: $general;
+  $decorationStmt = $conn->prepare("SELECT * FROM decoration WHERE id=:id");
+  $decorationStmt->execute(["id" => 1]);
+  $decoration = $decorationStmt->fetch(PDO::FETCH_ASSOC) ?: $decoration;
+  $panelStmt = $conn->prepare("SELECT * FROM panel_info WHERE panel_id=:id");
+  $panelStmt->execute(["id" => 1]);
+  $panel = $panelStmt->fetch(PDO::FETCH_ASSOC) ?: $panel;
+  $currStmt = $conn->prepare("SELECT * FROM currencies");
+  $currStmt->execute();
+  $currenciesAll = $currStmt->fetchAll(PDO::FETCH_ASSOC) ?: $currenciesAll;
+  $GLOBALS['__deepsmm_currencies_all'] = $currenciesAll;
 }
 
-if( $_COOKIE["u_id"] && $_COOKIE["u_login"] && $_COOKIE["u_password"] ):
+$currenciesByCode = [];
+$currencies = [];
+$offline_currencies = [];
+foreach ($currenciesAll as $cRow) {
+  $currenciesByCode[$cRow['currency_code']] = $cRow;
+  if ((int)$cRow['is_enable'] === 1) {
+    $currencies[] = $cRow;
+    if ((int)$cRow['id'] !== 1) {
+      $offline_currencies[] = $cRow;
+    }
+  }
+}
 
-  $row = $conn->prepare("SELECT * FROM clients WHERE client_id=:id");
-  $row->execute(array("id"=>$_COOKIE["u_id"] ));
-  $row = $row->fetch(PDO::FETCH_ASSOC);
+function get_currency_hash($code){
+  global $currenciesByCode;
+  return $currenciesByCode[$code]["currency_hash"] ?? null;
+}
+
+function is_user_currency_enable($currency_code){
+  global $currenciesByCode;
+  return isset($currenciesByCode[$currency_code]) ? $currenciesByCode[$currency_code]["is_enable"] : null;
+}
+
+$loggedUserRow = null;
+if( !empty($_COOKIE["u_id"]) && !empty($_COOKIE["u_login"]) && !empty($_COOKIE["u_password"]) ):
+
+  $stmt = $conn->prepare("SELECT * FROM clients WHERE client_id=:id");
+  $stmt->execute(array("id"=>$_COOKIE["u_id"] ));
+  $row = $stmt->fetch(PDO::FETCH_ASSOC);
   
-  $password = $row["password"];
+  $password = $row["password"] ?? null;
 
-  if( @$_COOKIE["u_password"] == $password ):
+  if( $row && @$_COOKIE["u_password"] == $password ):
+    $loggedUserRow = $row;
     $_SESSION["msmbilisim_userlogin"]      = 1;
     $_SESSION["msmbilisim_userid"]         = $row["client_id"];
     $_SESSION["msmbilisim_userpass"]       = $row["password"];
-      if( $access["admin_access"] ):
+      if( !empty($access["admin_access"]) ):
         $_SESSION["msmbilisim_adminlogin"] = 1;
 $_SESSION["currency_hash"] = get_currency_hash($row["currency_type"]);
 
 
-if(!$_COOKIE["currency_hash"]){
+if(empty($_COOKIE["currency_hash"])){
     $_SESSION["currency_hash"] = get_currency_hash($row["currency_type"]);
     setcookie("currency_hash",get_currency_hash($row["currency_type"]),strtotime('+28 days'),'/',null,null,true);
 }
@@ -51,28 +127,29 @@ if(!$_COOKIE["currency_hash"]){
     unset($_SESSION["msmbilisim_userpass"]);
     unset($_SESSION["msmbilisim_adminlogin"]);
     unset($_SESSION);
-    setcookie("u_id", $row["client_id"], time()-(60*60*24*7), '/', null, null, true );
-    setcookie("u_password", $row["password"], time()-(60*60*24*7), '/', null, null, true );
+    setcookie("u_id", $row["client_id"] ?? '', time()-(60*60*24*7), '/', null, null, true );
+    setcookie("u_password", $row["password"] ?? '', time()-(60*60*24*7), '/', null, null, true );
     setcookie("u_login", 'ok', time()-(60*60*24*7), '/', null, null, true );
-    setcookie("currency_hash",get_currency_hash($row["currency_type"]),time() - (60*60*24*7),'/',null,null,true);
+    setcookie("currency_hash",get_currency_hash($row["currency_type"] ?? ''),time() - (60*60*24*7),'/',null,null,true);
     session_destroy();
   endif;
 
 endif;
 
-if( $_COOKIE["a_id"] && $_COOKIE["a_login"] && $_COOKIE["a_password"] ):
+$admin = [];
+if( !empty($_COOKIE["a_id"]) && !empty($_COOKIE["a_login"]) && !empty($_COOKIE["a_password"]) ):
 
-  $admin      = $conn->prepare("SELECT * FROM admins WHERE admin_id=:id");
-  $admin      ->execute(array("id"=>$_COOKIE["a_id"] ));
-  $admin      = $admin->fetch(PDO::FETCH_ASSOC);
- $access   = json_decode($admin["access"],true);
-  $password = $admin["password"];
+  $adminStmt  = $conn->prepare("SELECT * FROM admins WHERE admin_id=:id");
+  $adminStmt  ->execute(array("id"=>$_COOKIE["a_id"] ));
+  $admin      = $adminStmt->fetch(PDO::FETCH_ASSOC);
+  $access     = json_decode($admin["access"] ?? '',true);
+  $password   = $admin["password"] ?? null;
 
-  if( @$_COOKIE["a_password"] == $password ):
-    $_SESSION["msmbilisim_adminslogin"]      = 1;
+  if( $admin && @$_COOKIE["a_password"] == $password ):
+    $_SESSION["msmbilisim_adminslogin"]     = 1;
     $_SESSION["msmbilisim_adminid"]         = $admin["admin_id"];
     $_SESSION["msmbilisim_adminpass"]       = $admin["password"];
-      if( $access["admin_access"] ):
+      if( !empty($access["admin_access"]) ):
         $_SESSION["msmbilisim_adminlogin"] = 1;
       endif;
   else:
@@ -81,118 +158,85 @@ if( $_COOKIE["a_id"] && $_COOKIE["a_login"] && $_COOKIE["a_password"] ):
     unset($_SESSION["msmbilisim_adminpass"]);
     unset($_SESSION["msmbilisim_adminlogin"]);
     unset($_SESSION);
-    setcookie("a_id", $admin["admin_id"], time()-(60*60*24*7), '/', null, null, true );
-    setcookie("a_password", $admin["password"], time()-(60*60*24*7), '/', null, null, true );
+    setcookie("a_id", $admin["admin_id"] ?? '', time()-(60*60*24*7), '/', null, null, true );
+    setcookie("a_password", $admin["password"] ?? '', time()-(60*60*24*7), '/', null, null, true );
     setcookie("a_login", 'ok', time()-(60*60*24*7), '/', null, null, true );
     session_destroy();
   endif;
 
 endif;
 
-
-$ordersid = $conn->prepare("SELECT * FROM orders WHERE order_increase=:id ");
-$ordersid->execute(array("id" => 1));
- $ordersid  = $ordersid->fetchAll();
-
-$settings = $conn->prepare("SELECT * FROM settings WHERE id=:id");
-$settings->execute(array("id"=>1));
-$settings = $settings->fetch(PDO::FETCH_ASSOC);
-
-$general = $conn->prepare("SELECT * FROM General_options WHERE id=:id");
-$general->execute(array("id"=>1));
-$general = $general->fetch(PDO::FETCH_ASSOC);
-
-$decoration = $conn->prepare("SELECT * FROM decoration WHERE id=:id");
-$decoration->execute(array("id"=>1));
-$decoration = $decoration->fetch(PDO::FETCH_ASSOC);
-
-$panel = $conn->prepare("SELECT * FROM panel_info WHERE panel_id=:id");
-$panel->execute(array("id"=>1));
-$panel = $panel->fetch(PDO::FETCH_ASSOC);
 define('THEME', $settings["site_theme"]);
 
 $loader   = new Twig_Loader_Filesystem(__DIR__.'/views/'.THEME);
-$twig     = new Twig_Environment($loader, ['autoescape' => false]);
+$twig     = new Twig_Environment($loader, [
+  'autoescape' => false,
+  'cache' => deepsmm_cache_dir() . DIRECTORY_SEPARATOR . 'twig',
+  'auto_reload' => true,
+]);
 
-function is_user_currency_enable($currency_code){
-global $conn;
-$is_enable = $conn->prepare("SELECT is_enable FROM currencies WHERE currency_code=:code");
-$is_enable->execute(array(
-"code" => $currency_code
-));
-$is_enable = $is_enable->fetch(PDO::FETCH_ASSOC)["is_enable"];
-return $is_enable;
-}
-$row = $conn->prepare("SELECT * FROM clients WHERE client_id=:id");
-  $row->execute(array("id"=>$_COOKIE["u_id"] ));
-  $row = $row->fetch(PDO::FETCH_ASSOC);
-if(is_user_currency_enable($row["currency_type"]) == "0"){
-
-$update = $conn->prepare("UPDATE clients SET currency_type=:currency_type WHERE client_id=:id ");
-
- $update = $update->execute(array("id"=>$row["client_id"],"currency_type"=>$settings["site_base_currency"]));
+if ($loggedUserRow === null && !empty($_SESSION["msmbilisim_userid"])) {
+  $uStmt = $conn->prepare("SELECT * FROM clients WHERE client_id=:id");
+  $uStmt->execute(["id" => $_SESSION["msmbilisim_userid"]]);
+  $loggedUserRow = $uStmt->fetch(PDO::FETCH_ASSOC) ?: null;
 }
 
-
-if($settings["site_currency_converter"] == "0"){
-if($row["currency_type"] !== $settings["site_base_currency"]){
-$update = $conn->prepare("UPDATE clients SET currency_type=:currency_type WHERE client_id=:id ");
-$update = $update->execute(array("id"=>$row["client_id"],"currency_type"=>$settings["site_base_currency"]));
+if ($loggedUserRow) {
+  $row = $loggedUserRow;
+  if(is_user_currency_enable($row["currency_type"]) == "0"){
+    $update = $conn->prepare("UPDATE clients SET currency_type=:currency_type WHERE client_id=:id ");
+    $update->execute(array("id"=>$row["client_id"],"currency_type"=>$settings["site_base_currency"]));
+    $row["currency_type"] = $settings["site_base_currency"];
+  }
+  if($settings["site_currency_converter"] == "0" && $row["currency_type"] !== $settings["site_base_currency"]){
+    $update = $conn->prepare("UPDATE clients SET currency_type=:currency_type WHERE client_id=:id ");
+    $update->execute(array("id"=>$row["client_id"],"currency_type"=>$settings["site_base_currency"]));
+    $row["currency_type"] = $settings["site_base_currency"];
+  }
+  $user = $row;
+} else {
+  $user = [];
 }
+
+$user['auth'] = $_SESSION["msmbilisim_userlogin"] ?? null;
+if( ($user["auth"] ?? null) != 1 && strpos($reqPath, '/resetpassword') === 0 && !empty($route[1]) ):
+  $uStmt = $conn->prepare("SELECT * FROM clients WHERE passwordreset_token=:id");
+  $uStmt->execute(array("id"=> $route[1] ));
+  $user = $uStmt->fetch(PDO::FETCH_ASSOC) ?: $user;
+endif;
+
+if (empty($admin) && !empty($_SESSION["msmbilisim_adminid"])) {
+  $adminStmt = $conn->prepare("SELECT * FROM admins WHERE admin_id=:id");
+  $adminStmt->execute(array("id"=>$_SESSION["msmbilisim_adminid"] ));
+  $admin = $adminStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+}
+if (!empty($admin)) {
+  $admin['auth']   = $_SESSION["msmbilisim_adminslogin"] ?? null;
+  $admin["access"] = is_array($admin["access"] ?? null) ? $admin["access"] : json_decode($admin["access"] ?? '',true);
+} else {
+  $admin = ['auth' => $_SESSION["msmbilisim_adminslogin"] ?? null, 'access' => []];
 }
 
-$user = $conn->prepare("SELECT * FROM clients WHERE client_id=:id");
-$user->execute(array("id"=>$_SESSION["msmbilisim_userid"] ));
-$user = $user->fetch(PDO::FETCH_ASSOC);
-$user['auth']     = $_SESSION["msmbilisim_userlogin"];
-if(  $user["auth"]  != 1):
-$user = $conn->prepare("SELECT * FROM clients WHERE passwordreset_token=:id");
-$user->execute(array("id"=> $route[1] ));
-$user = $user->fetch(PDO::FETCH_ASSOC);
-
-endif; 
-
-
-$admin = $conn->prepare("SELECT * FROM admins WHERE admin_id=:id");
-$admin->execute(array("id"=>$_SESSION["msmbilisim_adminid"] ));
-$admin = $admin->fetch(PDO::FETCH_ASSOC);
-$admin['auth']     = $_SESSION["msmbilisim_adminslogin"];
-$admin["access"]   = json_decode($admin["access"],true);
-
-
-
-
-
-$currencies = $conn->prepare("SELECT * FROM currencies WHERE is_enable=1");
-$currencies->execute();
-$currencies = $currencies->fetchAll(PDO::FETCH_ASSOC);
-$currencies_item .= "";
+$currencies_item = "";
 for($i = 0;$i < count($currencies);$i++){
-$x = $currencies[$i];
-$currency_code = $x["currency_code"];
-$currency_sym = $x["currency_symbol"];
-if($currency_code == $user["currency_type"]){
-    $currencies_item .= '';
-}else {
-$currencies_item .= '<li class="balance-dropdown__item">
+  $x = $currencies[$i];
+  $currency_code = $x["currency_code"];
+  $currency_sym = $x["currency_symbol"];
+  if($currency_code != ($user["currency_type"] ?? null)){
+    $currencies_item .= '<li class="balance-dropdown__item">
 <a href="javascript:void(0)" class="currencies-item balance-dropdown__link" data-rate-key="'.$currency_code.'" data-rate-symbol="'.$currency_sym.'">'.$currency_code.' '.$currency_sym.'</a></li>';
+  }
 }
 
-}
-
-$offline_currencies = $conn->prepare("SELECT * FROM currencies WHERE is_enable=1 AND id!=1");
-$offline_currencies->execute ();
-$offline_currencies = $offline_currencies->fetchAll(PDO::FETCH_ASSOC);
-$offline_currencies_item .= "";
-$offline_currencies_item_with_li .= "";
+$offline_currencies_item = "";
+$offline_currencies_item_with_li = "";
 for($i = 0;$i < count($offline_currencies);$i++){
-$x = $offline_currencies[$i];
-$currency_code = $x["currency_code"];
-$currency_sym = $x["currency_symbol"];
-$offline_currencies_item .= '<a class="dropdown-item" href="service/'.$currency_code.'">'.$currency_code.' '.$currency_sym.'</a>';
-$offline_currencies_item_with_li .=  '<li><a class="dropdown-item" href="service/'.$currency_code.'">'.$currency_code.' '.$currency_sym.'</a></li>';
+  $x = $offline_currencies[$i];
+  $currency_code = $x["currency_code"];
+  $currency_sym = $x["currency_symbol"];
+  $offline_currencies_item .= '<a class="dropdown-item" href="service/'.$currency_code.'">'.$currency_code.' '.$currency_sym.'</a>';
+  $offline_currencies_item_with_li .= '<li><a class="dropdown-item" href="service/'.$currency_code.'">'.$currency_code.' '.$currency_sym.'</a></li>';
 }
-
 
 foreach ( glob(__DIR__.'/helper/*.php') as $helper ) {
   require $helper;

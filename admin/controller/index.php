@@ -14,13 +14,13 @@ $clients = $conn->prepare("SELECT * FROM clients ORDER BY client_id DESC LIMIT 5
 $clients->execute(array());
 $clients = $clients->fetchAll(PDO::FETCH_ASSOC);
 
-$failCount = $conn->prepare("SELECT * FROM orders WHERE orders.dripfeed='1' && orders.subscriptions_type='1' && order_error!=:error ");
+$failCount = $conn->prepare("SELECT COUNT(*) FROM orders WHERE orders.dripfeed='1' && orders.subscriptions_type='1' && order_error!=:error ");
 $failCount->execute(array("error"=>"-"));
-$failCount = $failCount->rowCount();
+$failCount = (int)$failCount->fetchColumn();
 
-$todayCount = $conn->prepare("SELECT * FROM orders WHERE last_check=:error ");
+$todayCount = $conn->prepare("SELECT COUNT(*) FROM orders WHERE last_check=:error ");
 $todayCount->execute(array("error"=> date("Y-m-d") ));
-$todayCount = $todayCount->rowCount();
+$todayCount = (int)$todayCount->fetchColumn();
 
 $services = $conn->prepare("SELECT * FROM services RIGHT JOIN categories ON categories.category_id = services.category_id LEFT JOIN service_api ON service_api.id = services.service_api ORDER BY categories.category_line,services.service_line ASC ");
 $services->execute(array());

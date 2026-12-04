@@ -16,7 +16,8 @@ return [
     'host'    =>  getenv('DB_HOST') ? getenv('DB_HOST') : 'gateway01.us-west-2.prod.aws.tidbcloud.com',
     'user'    =>  getenv('DB_USER') ? getenv('DB_USER') : '2ez5163rGDgMtSz.root',
     'pass'    =>  getenv('DB_PASS') !== false ? getenv('DB_PASS') : 'WVgxbbyE5N4TUXPN',
-    'port'    =>  '4000',
-    'charset' =>  'utf8mb4' 
+    'port'    =>  getenv('DB_PORT') ? getenv('DB_PORT') : '4000',
+    'charset' =>  'utf8mb4',
+    'ssl_ca'  =>  getenv('DB_SSL_CA') !== false ? getenv('DB_SSL_CA') : __DIR__ . '/../vendor/composer/ca-bundle/res/cacert.pem' 
   ]
 ];

@@ -16,26 +16,25 @@ if ($settings["email_confirmation"] == 1 && $user["email_type"] == 1) {
 
 $clientId = $user["client_id"];
 
-// Order stats counts
-$stPending = $conn->prepare("SELECT COUNT(*) FROM orders WHERE client_id = :cid AND order_status = 'pending'");
-$stPending->execute(['cid' => $clientId]);
-$pendingCount = $stPending->fetchColumn() ?: 0;
+// Single aggregated query for all order status counts
+$stCounts = $conn->prepare("
+    SELECT
+        SUM(CASE WHEN order_status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
+        SUM(CASE WHEN order_status IN ('inprogress', 'processing') THEN 1 ELSE 0 END) AS inprogress_cnt,
+        SUM(CASE WHEN order_status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
+        SUM(CASE WHEN order_status = 'partial' THEN 1 ELSE 0 END) AS partial_cnt,
+        SUM(CASE WHEN order_status IN ('canceled', 'fail') THEN 1 ELSE 0 END) AS canceled_cnt
+    FROM orders
+    WHERE client_id = :cid
+");
+$stCounts->execute(['cid' => $clientId]);
+$countsRow = $stCounts->fetch(PDO::FETCH_ASSOC) ?: [];
 
-$stProgress = $conn->prepare("SELECT COUNT(*) FROM orders WHERE client_id = :cid AND (order_status = 'inprogress' OR order_status = 'processing')");
-$stProgress->execute(['cid' => $clientId]);
-$inprogressCount = $stProgress->fetchColumn() ?: 0;
-
-$stCompleted = $conn->prepare("SELECT COUNT(*) FROM orders WHERE client_id = :cid AND order_status = 'completed'");
-$stCompleted->execute(['cid' => $clientId]);
-$completedCount = $stCompleted->fetchColumn() ?: 0;
-
-$stPartial = $conn->prepare("SELECT COUNT(*) FROM orders WHERE client_id = :cid AND order_status = 'partial'");
-$stPartial->execute(['cid' => $clientId]);
-$partialCount = $stPartial->fetchColumn() ?: 0;
-
-$stCanceled = $conn->prepare("SELECT COUNT(*) FROM orders WHERE client_id = :cid AND (order_status = 'canceled' OR order_status = 'fail')");
-$stCanceled->execute(['cid' => $clientId]);
-$canceledCount = $stCanceled->fetchColumn() ?: 0;
+$pendingCount = (int)($countsRow['pending_cnt'] ?? 0);
+$inprogressCount = (int)($countsRow['inprogress_cnt'] ?? 0);
+$completedCount = (int)($countsRow['completed_cnt'] ?? 0);
+$partialCount = (int)($countsRow['partial_cnt'] ?? 0);
+$canceledCount = (int)($countsRow['canceled_cnt'] ?? 0);
 
 // Recent orders
 $stRecent = $conn->prepare("SELECT o.*, s.service_name FROM orders o LEFT JOIN services s ON s.service_id = o.service_id WHERE o.client_id = :cid ORDER BY o.order_id DESC LIMIT 5");
@@ -58,13 +57,22 @@ $platformsData = [
     ['name' => 'Google / Recensioni', 'icon' => 'fab fa-google', 'color' => '#4285F4', 'cat_keyword' => 'Google', 'count' => 89],
 ];
 
-// Dynamically count services for each platform from DB
+// Dynamically count services per category in one cached query instead of 12 LIKE queries
+$catServiceCounts = deepsmm_cache_remember('dashboard_cat_service_counts', 120, function () use ($conn) {
+    $q = $conn->query("SELECT c.category_name, COUNT(*) AS cnt FROM services s INNER JOIN categories c ON c.category_id = s.category_id WHERE s.service_type = 2 GROUP BY c.category_id, c.category_name");
+    return $q ? $q->fetchAll(PDO::FETCH_ASSOC) : [];
+});
+
 foreach ($platformsData as &$p) {
-    $q = $conn->prepare("SELECT COUNT(*) FROM services s INNER JOIN categories c ON c.category_id = s.category_id WHERE c.category_name LIKE :kw AND s.service_type = 2");
-    $q->execute(['kw' => '%' . $p['cat_keyword'] . '%']);
-    $cnt = $q->fetchColumn();
-    if ($cnt > 0) {
-        $p['count'] = $cnt;
+    $kw = $p['cat_keyword'];
+    $sum = 0;
+    foreach ($catServiceCounts as $row) {
+        if (stripos($row['category_name'], $kw) !== false) {
+            $sum += (int)$row['cnt'];
+        }
+    }
+    if ($sum > 0) {
+        $p['count'] = $sum;
     }
 }
 unset($p);

@@ -49,7 +49,9 @@ if (SUBFOLDER === true) {
     $route[$index - 1] = $value;
   endforeach;
 }
-$panel_orders = countRow(["table" => "orders"]);
+$panel_orders = deepsmm_cache_remember('panel_orders_count', 60, function () {
+  return countRow(["table" => "orders"]);
+});
 
 if (!empty($_GET["lang"])) {
   $requested_lang = preg_replace('/[^a-zA-Z0-9_\-]/', '', $_GET["lang"]);
@@ -110,11 +112,16 @@ if($selectedLang == "ar"){
   $table_rtl = "";
 }
 
-$selectedLangName = $conn->prepare("SELECT language_name FROM languages WHERE language_code=:code");
-$selectedLangName->execute([
-  "code" => $selectedLang
-]);
-$selectedLangName = $selectedLangName->fetchColumn();
+$langRowsAll = deepsmm_cache_remember('languages_all', 120, function () use ($conn) {
+  return $conn->query("SELECT * FROM languages")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+});
+$selectedLangName = '';
+foreach ($langRowsAll as $lr) {
+  if (($lr['language_code'] ?? '') === $selectedLang) {
+    $selectedLangName = $lr['language_name'];
+    break;
+  }
+}
 
 if (!isset($route[0]) && $_SESSION["msmbilisim_userlogin"] == true) {
   $route[0] = "dashboard";
@@ -155,7 +162,17 @@ $pageurl = $link;
 
 
 
-$blacklistedIPs = $conn->query("SELECT ip_address FROM blacklisted_ips")->fetchAll(PDO::FETCH_COLUMN);
+$guardBoot = deepsmm_cache_remember('index_guard_boot', 120, function () use ($conn) {
+  $ips = $conn->query("SELECT ip_address FROM blacklisted_ips")->fetchAll(PDO::FETCH_COLUMN) ?: [];
+  $pr = $conn->prepare("SELECT paidRent FROM admin_constants WHERE id=?");
+  $pr->execute([1]);
+  return [
+    'blacklisted_ips' => $ips,
+    'paid_rent' => $pr->fetchColumn(),
+  ];
+});
+
+$blacklistedIPs = $guardBoot['blacklisted_ips'];
 $user_ip = $_SERVER['REMOTE_ADDR'];
 
 if (in_array($user_ip, $blacklistedIPs)) :
@@ -169,17 +186,7 @@ if (route(0) != "$rentaladmin" && $settings["site_maintenance"] == 1):
   exit();
 endif;
 
-if (route(0) != "$rentaladmin" && $settings["site_maintenance"] == 1):
-  include 'app/views/maintenance.php';
-  exit();
-endif;
-
-
-$paidRent = $conn->prepare("SELECT paidRent FROM admin_constants WHERE id=?");
-$paidRent->execute([
-  1
-]);
-$paidRent = $paidRent->fetchColumn();
+$paidRent = $guardBoot['paid_rent'];
 
 if (!$paidRent && route(0) != "$rentaladmin") {
   include 'app/views/suspended.php';
@@ -228,9 +235,9 @@ else:
   $active_menu = route(0);
 endif;
 if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
-  $languages = $conn->prepare("SELECT * FROM languages WHERE language_type=:type");
-  $languages->execute(array("type" => 2));
-  $languages = $languages->fetchAll(PDO::FETCH_ASSOC);
+  $languages = array_values(array_filter($langRowsAll, function ($l) {
+    return (int)($l['language_type'] ?? 0) === 2;
+  }));
   $languagesL = [];
   foreach ($languages as $language) {
     $l["name"] = $language["language_name"];
@@ -245,8 +252,6 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
     array_push($languagesL, $l);
   }
 
-  // print_r($languagesL);exit;
-
   if (!$templateDir) {
     $templateDir = route($routeType);
   }
@@ -255,91 +260,105 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
   else:
     $contentGet = $templateDir;
   endif;
-  $content = $conn->prepare("SELECT * FROM pages WHERE page_get=:get ");
-  $content->execute(array("get" => $contentGet));
-  $content = $content->fetch(PDO::FETCH_ASSOC);
-  $pageactive = $content["page_status"];
-  $seo_description = $content["seo_description"];
-  $seo_title = $content["seo_title"];
-  $seo_keywords = $content["seo_keywords"];
-  $content1 = $content["page_content"];
-  $content2 = $content["page_content2"];
+
+  $siteContentCache = deepsmm_cache_remember('index_site_content', 120, function () use ($conn) {
+    $pagesRows = $conn->query("SELECT * FROM pages")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $pagesByGet = [];
+    foreach ($pagesRows as $pr) {
+      $pagesByGet[$pr['page_get']] = $pr;
+    }
+
+    $blogsRows = $conn->query("SELECT * FROM blogs")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $blogsActive = [];
+    $blogsByGet = [];
+    foreach ($blogsRows as $br) {
+      $blogsByGet[$br['blog_get']] = $br;
+      if ((int)($br['status'] ?? 0) === 1) {
+        $blogsActive[] = $br;
+      }
+    }
+
+    $menusRows = $conn->query("SELECT * FROM menus ORDER BY menu_line ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $menusInternal = [];
+    $menusExternal = [];
+    foreach ($menusRows as $mr) {
+      if (($mr['visible'] ?? '') === 'Internal') {
+        $menusInternal[] = $mr;
+      } elseif (($mr['visible'] ?? '') === 'External') {
+        $menusExternal[] = $mr;
+      }
+    }
+
+    $lastOrder = $conn->query("SELECT * FROM orders ORDER BY order_id DESC LIMIT 1")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $newsRows = $conn->query("SELECT * FROM news ORDER BY news_date DESC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $intRows = $conn->query("SELECT * FROM integrations WHERE status=2")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    return [
+      'pages_by_get' => $pagesByGet,
+      'blogs_active' => $blogsActive,
+      'blogs_by_get' => $blogsByGet,
+      'menus_internal' => $menusInternal,
+      'menus_external' => $menusExternal,
+      'last_order' => $lastOrder,
+      'news' => $newsRows,
+      'integrations' => $intRows,
+    ];
+  });
+
+  $content = $siteContentCache['pages_by_get'][$contentGet] ?? [];
+  $pageactive = $content["page_status"] ?? null;
+  $seo_description = $content["seo_description"] ?? null;
+  $seo_title = $content["seo_title"] ?? null;
+  $seo_keywords = $content["seo_keywords"] ?? null;
+  $content1 = $content["page_content"] ?? null;
+  $content2 = $content["page_content2"] ?? null;
 
   if ($pageactive == 1) {
     $PageText = true;
   }
 
+  $blogGet = $route[1] ?? '';
+  $blog = $siteContentCache['blogs_by_get'][$blogGet] ?? [];
+  $blogcontent = $blog["content"] ?? null;
+  $blogtitle = $blog["title"] ?? null;
+  $blogimage = $blog["image_file"] ?? null;
 
-  $blogGet = $route[1];
-
-  $blog = $conn->prepare("SELECT * FROM blogs WHERE blog_get=:get ");
-  $blog->execute(array("get" => $blogGet));
-  $blog = $blog->fetch(PDO::FETCH_ASSOC);
-  $blogcontent = $blog["content"];
-  $blogtitle = $blog["title"];
-  $blogimage = $blog["image_file"];
-
-
-
-  $blogs = $conn->prepare("SELECT * FROM blogs WHERE status=:status ");
-  $blogs->execute(array("status" => 1));
-  $blogs = $blogs->fetchAll();
+  $blogs = $siteContentCache['blogs_active'];
 
   if (is_array($user) && $user["auth"]):
 
-    $menus = $conn->prepare("SELECT * FROM menus WHERE visible=:Internal ORDER BY menu_line ASC ");
-    $menus->execute(array("Internal" => "Internal"));
-    $menus = $menus->fetchAll();
-    $menuslug = $menus["slug"];
+    $menus = $siteContentCache['menus_internal'];
+    $menuslug = $menus["slug"] ?? null;
     
     for($i = 0; $i < count($menus); $i++){
-        $menu_lang_name = json_decode($menus[$i]["menu_name_lang"],1)[$user["lang"]];
-        
+        $menu_lang_name = json_decode($menus[$i]["menu_name_lang"],1)[$user["lang"]] ?? null;
         if(!$menu_lang_name){
-        $menus[$i]["menu_name"] = $menus[$i]["name"];
+          $menus[$i]["menu_name"] = $menus[$i]["name"];
         } else {
-            $menus[$i]["menu_name"] = $menu_lang_name;
+          $menus[$i]["menu_name"] = $menu_lang_name;
         }
     }
 
-    $ref_content = $conn->prepare("SELECT * FROM referral WHERE referral_code=:referral_code ");
-    $ref_content->execute(array("referral_code" => $user['ref_code']));
-    $ref_content = $ref_content->fetchAll();
-
-
-    $panel_info = $conn->prepare("SELECT * FROM panel_info WHERE panel_id=:id ");
-    $panel_info->execute(array("id" => 1));
-    $panel_info = $panel_info->fetchAll();
-
-    $ref_payouts = $conn->prepare("SELECT * FROM referral WHERE referral_code=:r_p_code ");
-    $ref_payouts->execute(array("r_p_code" => $user['ref_code']));
-    $ref_payouts = $ref_payouts->fetchAll();
+    $panel_info = [$panel];
 
   else:
 
-
-    $menus = $conn->prepare("SELECT * FROM menus WHERE visible=:visible ORDER BY menu_line ASC ");
-    $menus->execute(array("visible" => "External"));
-    $menus = $menus->fetchAll();
-    $menuslug = $menus["slug"];
+    $menus = $siteContentCache['menus_external'];
+    $menuslug = $menus["slug"] ?? null;
     
     for($i = 0; $i < count($menus); $i++){
-        $menu_lang_name = json_decode($menus[$i]["menu_name_lang"],1)[$selectedLang];
+        $menu_lang_name = json_decode($menus[$i]["menu_name_lang"],1)[$selectedLang] ?? null;
         if(!$menu_lang_name){
-        $menus[$i]["menu_name"] = $menus[$i]["name"];
+          $menus[$i]["menu_name"] = $menus[$i]["name"];
         } else {
-            $menus[$i]["menu_name"] = $menu_lang_name;
+          $menus[$i]["menu_name"] = $menu_lang_name;
         }
     }
     
   endif;
-  $allorders = $conn->prepare("SELECT * FROM orders ORDER BY order_id DESC LIMIT 1");
-  $allorders->execute();
-  $allorders = $allorders->fetchAll();
+  $allorders = $siteContentCache['last_order'];
   $totalorder = "1";
-  $news = $conn->prepare("SELECT * FROM news ORDER BY news_date DESC");
-  $news->execute(array());
-  $news = $news->fetchAll();
+  $news = $siteContentCache['news'];
 
 
   $panel_orders_pattern = json_decode($settings["panel_orders_pattern"], true);
@@ -349,15 +368,10 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
 
   if (is_array($user) && $user["auth"]):
 
-    $bid_from_db = $conn->prepare("SELECT broadcast_id FROM clients WHERE client_id=:cid");
-    $bid_from_db->execute(array("cid" => $user["client_id"]));
-    $bid_from_db = $bid_from_db->fetch(PDO::FETCH_ASSOC)["broadcast_id"];
-
+    $bid_from_db = $user["broadcast_id"] ?? null;
 
     $user["balance"] = format_amount_string(
       $user["currency_type"],
-
-
       from_to($currencies_array, $settings["site_base_currency"], $user["currency_type"], $user["balance"])
     );
     $user["spent"] = format_amount_string($user["currency_type"], from_to($currencies_array, $settings["site_base_currency"], $user["currency_type"], $user["spent"]));
@@ -499,33 +513,22 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
   } else {
 
 
-    $uye_id = $user["client_id"];
-    $dripfeedvarmi = $conn->prepare("SELECT * FROM orders WHERE client_id=$uye_id and dripfeed=2");
-    if ($dripfeedvarmi->rowCount()) {
-      $dripfeedcount = 1;
-    } else {
-      $dripfeedcount = 0;
-    }
-
-
-    $uye_id = $user["client_id"];
-    $refillvarmi = $conn->prepare("SELECT * FROM refill_status WHERE client_id=$uye_id ");
-    if ($refillvarmi->rowCount()) {
-      $refillavailable = 1;
-    } else {
-      $refillavailable = 0;
-    }
-    $subscriptionsvarmi = $conn->prepare("SELECT * FROM orders WHERE client_id=$uye_id and subscriptions_type=2");
-    if ($subscriptionsvarmi->rowCount()) {
-      $subscriptionscount = 1;
-    } else {
-      $subscriptionscount = 0;
-    }
-
-
-    $statubul = $conn->prepare("SELECT SUM(payment_amount) as toplam FROM payments WHERE client_id=:client_id ");
-    $statubul->execute(array("client_id" => $uye_id));
-    $statubul = $statubul->fetch(PDO::FETCH_ASSOC);
+    $uye_id = (int)$user["client_id"];
+    $userMetaStmt = $conn->prepare("
+      SELECT
+        (SELECT MAX(CASE WHEN dripfeed=2 THEN 1 ELSE 0 END) FROM orders WHERE client_id=:c1) AS has_df,
+        (SELECT MAX(CASE WHEN subscriptions_type=2 THEN 1 ELSE 0 END) FROM orders WHERE client_id=:c2) AS has_sub,
+        (SELECT 1 FROM refill_status WHERE client_id=:c3 LIMIT 1) AS has_refill,
+        (SELECT COALESCE(SUM(payment_amount), 0) FROM payments WHERE client_id=:c4) AS toplam,
+        (SELECT COUNT(*) FROM tickets WHERE client_id=:c5 AND support_new=2) AS new_tickets
+    ");
+    $userMetaStmt->execute(['c1' => $uye_id, 'c2' => $uye_id, 'c3' => $uye_id, 'c4' => $uye_id, 'c5' => $uye_id]);
+    $userMeta = $userMetaStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    $dripfeedcount = !empty($userMeta['has_df']) ? 1 : 0;
+    $subscriptionscount = !empty($userMeta['has_sub']) ? 1 : 0;
+    $refillavailable = !empty($userMeta['has_refill']) ? 1 : 0;
+    $statubul = ['toplam' => $userMeta['toplam'] ?? 0];
+    $newTicketCount = (int)($userMeta['new_tickets'] ?? 0);
 
 
     if ($statubul["toplam"] <= $bronz_statu):
@@ -548,30 +551,17 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
       $statusu = "NEW";
     endif;
 
-    $ref_content = $conn->prepare("SELECT * FROM referral WHERE referral_code=:referral_code ");
-    $ref_content->execute(array("referral_code" => $user['ref_code']));
-    $ref_content = $ref_content->fetchAll();
+    $ref_content = [];
+    $ref_payouts = [];
+    if (route(0) === 'affiliates' || route(0) === 'refer') {
+      $rcStmt = $conn->prepare("SELECT * FROM referral WHERE referral_code=:referral_code ");
+      $rcStmt->execute(array("referral_code" => $user['ref_code']));
+      $ref_content = $rcStmt->fetchAll();
 
-    $ref_payouts = $conn->prepare("SELECT * FROM referral_payouts WHERE r_p_code=:r_p_code ORDER BY r_p_id DESC");
-    $ref_payouts->execute(array("r_p_code" => $user['ref_code']));
-    $ref_payouts = $ref_payouts->fetchAll();
-
-    $panel_info = $conn->prepare("SELECT * FROM panel_info WHERE panel_id=:id ");
-    $panel_info->execute(array("id" => 1));
-    $panel_info = $panel_info->fetchAll();
-
-
-    $allorders = $conn->prepare("SELECT * FROM orders ORDER BY order_id DESC LIMIT 1  ");
-    $allorders->execute(array());
-    $allorders = $allorders->fetchAll();
-
-
-
-
-    $news = $conn->prepare("SELECT * FROM news ORDER BY news_date DESC");
-    $news->execute(array());
-    $news = $news->fetchAll(PDO::FETCH_ASSOC);
-
+      $rpStmt = $conn->prepare("SELECT * FROM referral_payouts WHERE r_p_code=:r_p_code ORDER BY r_p_id DESC");
+      $rpStmt->execute(array("r_p_code" => $user['ref_code']));
+      $ref_payouts = $rpStmt->fetchAll();
+    }
 
     for ($i = 0; $i < count($news); $i++) {
 
@@ -678,7 +668,7 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
         "active_menu" => $active_menu,
         'ticketList' => $ticketList,
         'messageList' => $messageList,
-        'ticketCount' => new_ticket($user['client_id']),
+        'ticketCount' => $newTicketCount,
         'paymentsList' => $methodList,
         'integrationsList' => $methoList,
         'payments' => $paymentHistory,
@@ -754,53 +744,11 @@ if (route(0) != "$rentaladmin" && route(0) != "ajax_data") {
   }
 
   if (route(0) != "$rentaladmin" && route(1) != 'v2' && route(0) != 'ajax_data') {
-
-
-    $int1 = $conn->prepare('SELECT * FROM integrations WHERE status=:status && visibility=:visibility');
-    $int1->execute(
-      array(
-        'status' => 2,
-        'visibility' => 1
-      )
-    );
-
-    if ($int1) {
-      foreach ($int1 as $int) {
+    $isLoggedIn = ($_SESSION['msmbilisim_userlogin'] == 1);
+    foreach ($siteContentCache['integrations'] as $int) {
+      $vis = (int)($int['visibility'] ?? 0);
+      if ($vis === 1 || (!$isLoggedIn && $vis === 2) || ($isLoggedIn && $vis === 3)) {
         echo $int['code'];
-      }
-    }
-
-    if ($_SESSION['msmbilisim_userlogin'] != 1) {
-
-      $int2 = $conn->prepare('SELECT * FROM integrations WHERE status=:status && visibility=:visibility');
-      $int2->execute(
-        array(
-          'status' => 2,
-          'visibility' => 2
-        )
-      );
-
-      if ($int2) {
-        foreach ($int2 as $int) {
-          echo $int['code'];
-        }
-      }
-    }
-
-    if ($_SESSION['msmbilisim_userlogin'] == 1) {
-
-      $int3 = $conn->prepare('SELECT * FROM integrations WHERE status=:status && visibility=:visibility');
-      $int3->execute(
-        array(
-          'status' => 2,
-          'visibility' => 3
-        )
-      );
-
-      if ($int3) {
-        foreach ($int3 as $int) {
-          echo $int['code'];
-        }
       }
     }
   }
